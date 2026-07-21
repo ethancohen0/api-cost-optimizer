@@ -41,7 +41,17 @@ coverage will be partial.
 3. **Read the JSON.** It has `meta` (files/call-sites scanned, assumptions),
    `totals` (headline monthly savings + risk exposure), and `findings` (each with
    `check`, `severity`, `file`, `line`, `per_call_usd`, `per_1k_usd`,
-   `monthly_usd`, `savings_type`, `suggestion`, `detail`).
+   `monthly_usd`, `savings_type`, `model`, `model_resolution`, `suggestion`,
+   `detail`).
+
+   `model_resolution` says how much to trust a finding's pricing. `literal`
+   (quoted in the call) and `constant` (resolved from a same-file assignment,
+   e.g. an env-var default) are reliable. `assumed` means the model couldn't be
+   determined statically and a vendor default stood in — that dollar figure is a
+   placeholder, not a costed number. If `meta.assumed_model_sites` is non-zero,
+   **say so in your report** and offer to re-run with `--assume-model <id>` once
+   the user says what they actually call. Never present an assumed-model figure
+   as a costed saving.
 
 4. **Prune false positives — this is the hybrid step, don't skip it.** The
    analyzer flags candidates mechanically. For the judgment-heavy checks, open
@@ -52,9 +62,12 @@ coverage will be partial.
      drop the finding. Flag it only when the call looks like classification,
      short extraction, formatting, or a cheap sub-task.
    - `oversized_prompt`: read the prompt. If it's all load-bearing, the trim
-     estimate won't hold — downgrade or drop it. Note the analyzer only measures
-     **string literals**; prompts built from variables or multiplication won't be
-     sized, so a clean result here isn't proof of no bloat.
+     estimate won't hold — downgrade or drop it. The analyzer measures **string
+     literals**, including prompts hoisted to a module-level constant and passed
+     by name (the `detail` says when it resolved one). Prompts assembled at
+     **runtime** — concatenated from variables, loaded from a file or DB, built
+     by a template function — still aren't sized, so a clean result here isn't
+     proof of no bloat.
    - `redundant_calls`: confirm the loop really issues N independent calls (not,
      say, a retry wrapper) before recommending batching.
    - `no_streaming`: this is UX/latency, not a direct token saving — present it

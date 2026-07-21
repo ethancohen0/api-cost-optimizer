@@ -45,6 +45,15 @@ ASSUMED_INPUT_TOKENS = 1_500           # fallback when prompt size can't be meas
 ASSUMED_OUTPUT_TOKENS = 500            # fallback output length for cost math
 LOOP_LOOKBACK_LINES = 20               # how far above a call to look for an enclosing loop
 
+# Fallback when a call site's model can't be resolved at all. Production code
+# usually reads the ID from config, so refusing to price those calls silently
+# drops the most valuable check (wrong_model_tier). We assume a common default
+# per vendor instead, and label every finding derived from it as assumed.
+DEFAULT_ASSUMED_MODEL = {
+    "anthropic": "claude-opus-4-8",
+    "openai": "gpt-4o",
+}
+
 SKIP_DIRS = {
     "node_modules", ".venv", "venv", "env", ".git", "dist", "build", ".next",
     "__pycache__", ".mypy_cache", ".pytest_cache", ".tox", "coverage",
@@ -168,10 +177,116 @@ def string_literals(block):
     return out
 
 
+# An assignment immediately preceding a string literal: `NAME =`, with an
+# optional TS type annotation (`const NAME: string = "..."`).
+ASSIGN_TAIL_RE = re.compile(r"""([A-Za-z_$][\w$]*)\s*(?::\s*[\w\[\]<>.,| ]+)?\s*=\s*$""")
+IDENT_REF_RE = re.compile(r"""\b([A-Za-z_$][\w$]*)\b""")
+
 MODEL_RE = re.compile(r"""\bmodel\b\s*[:=]\s*['"]([^'"]+)['"]""")
+# `model: MODEL` / `model=self.model` — the model passed as an identifier.
+MODEL_IDENT_RE = re.compile(r"""\bmodel\b\s*[:=]\s*([A-Za-z_$][\w$.]*)""")
+STR_LIT_RE = re.compile(r"""['"]([^'"]+)['"]""")
 MAXTOK_PRESENT_RE = re.compile(r"\b(?:max_tokens|max_completion_tokens|maxTokens)\b")
 MAXTOK_VAL_RE = re.compile(r"\b(?:max_tokens|max_completion_tokens|maxTokens)\b\s*[:=]\s*(\d+)")
 STREAM_TRUE_RE = re.compile(r"\bstream\b\s*[:=]\s*(?:True|true)\b")
+
+
+def collect_string_constants(text):
+    """Map identifier -> string literals assigned to it anywhere in the file.
+
+    Prompts are usually hoisted to a module-level constant and passed to the
+    call by name, so sizing only the literals inside the call parentheses
+    measures them as zero. Scanning file-wide lets the size-driven checks see
+    the real prompt. Quote-aware (handles ' " ` and triple quotes)."""
+    consts = {}
+    n = len(text)
+    j = 0
+    while j < n:
+        c = text[j]
+        if c in "\"'`":
+            if text[j:j + 3] == c * 3:
+                q = c * 3
+                k = text.find(q, j + 3)
+                if k == -1:
+                    break
+                content, end = text[j + 3:k], k + 3
+            else:
+                k = j + 1
+                buf = []
+                while k < n:
+                    ch = text[k]
+                    if ch == "\\":
+                        k += 2
+                        continue
+                    if ch == c:
+                        break
+                    if ch == "\n" and c != "`":   # unterminated single-line string
+                        break
+                    buf.append(ch)
+                    k += 1
+                content, end = "".join(buf), k + 1
+            m = ASSIGN_TAIL_RE.search(text[max(0, j - 160):j])
+            if m:
+                consts.setdefault(m.group(1), []).append(content)
+            j = end
+            continue
+        j += 1
+    return consts
+
+
+def referenced_constants(block, constants):
+    """String literals reachable from identifiers named inside this call block."""
+    out = []
+    for ident in set(IDENT_REF_RE.findall(block)):
+        out.extend(constants.get(ident, ()))
+    return out
+
+
+def assignment_literals(text, ident):
+    """String literals from module-level assignments to `ident` in this file.
+
+    Only the last dotted segment is matched, so `self.model` resolves via a
+    `model = "..."` assignment. Returns every literal on the right-hand side,
+    in source order — the caller decides which one is actually a model ID."""
+    name = re.escape(ident.split(".")[-1])
+    out = []
+    for m in re.finditer(rf"\b{name}\b\s*[:=]\s*([^\n;]+)", text):
+        out.extend(STR_LIT_RE.findall(m.group(1)))
+    return out
+
+
+def resolve_model(block, text, vendor, pricing, assume_override=None):
+    """Resolve a call site's model to a pricing entry.
+
+    Returns (model_key, price, resolution) where resolution is one of:
+      literal   quoted model string in the call itself
+      constant  call passes an identifier, resolved via a same-file assignment
+                (covers `MODEL = process.env.X || "claude-opus-4-7"` and
+                 `MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-...")`)
+      assumed   unresolvable — a vendor default stands in, and every finding
+                built from it is labelled so the report can disclose it
+
+    Candidate literals are matched against the pricing table rather than taken
+    by position, so an env-var *name* is never mistaken for a model ID.
+    """
+    m = MODEL_RE.search(block)
+    if m:
+        key, price = lookup_model(m.group(1), pricing)
+        if price:
+            return key, price, "literal"
+        # Quoted but unrecognised (e.g. a fine-tune or a model newer than the
+        # pricing table). Don't silently substitute a different model's prices.
+    else:
+        ident_m = MODEL_IDENT_RE.search(block)
+        if ident_m:
+            for lit in assignment_literals(text, ident_m.group(1)):
+                key, price = lookup_model(lit, pricing)
+                if price:
+                    return key, price, "constant"
+
+    fallback = assume_override or DEFAULT_ASSUMED_MODEL.get(vendor)
+    key, price = lookup_model(fallback, pricing)
+    return key, price, "assumed"
 
 
 def line_index(text):
@@ -213,7 +328,8 @@ def price_per_token(price_entry, kind):
 
 
 def make_finding(check, severity, savings_type, rel, line, model_key,
-                 per_call, suggestion, detail, assumed_calls):
+                 per_call, suggestion, detail, assumed_calls,
+                 model_resolution="literal"):
     per_call = round(max(per_call, 0.0), 8)
     monthly = 0.0 if savings_type == "ux" else round(per_call * assumed_calls, 4)
     return {
@@ -223,6 +339,7 @@ def make_finding(check, severity, savings_type, rel, line, model_key,
         "file": rel,
         "line": line,
         "model": model_key,
+        "model_resolution": model_resolution,  # literal | constant | assumed
         "per_call_usd": per_call,
         "per_1k_usd": round(per_call * 1_000, 4),
         "monthly_usd": monthly,
@@ -231,17 +348,31 @@ def make_finding(check, severity, savings_type, rel, line, model_key,
     }
 
 
-def analyze_call(vendor, sig_text, block, rel, line, looped, pricing, assumed_calls):
+def analyze_call(vendor, sig_text, block, rel, line, looped, pricing,
+                 assumed_calls, text="", assume_override=None, constants=None):
     findings = []
     is_stream_call = any(s in sig_text for s in STREAM_SIGNATURES)
 
-    model_m = MODEL_RE.search(block)
-    model_str = model_m.group(1) if model_m else None
-    model_key, price = lookup_model(model_str, pricing)
+    model_key, price, resolution = resolve_model(
+        block, text, vendor, pricing, assume_override)
+    assumed = resolution == "assumed"
+    # An assumed model can't support a hard savings claim — demote those
+    # findings to the softer "estimate" bucket so the headline stays honest.
+    def bucket(kind):
+        return "estimate" if assumed and kind == "savings" else kind
 
-    literals = string_literals(block)
+    inline = string_literals(block)
+    # Prompts hoisted to a module-level constant and passed by name are part of
+    # this call's payload even though they aren't inside the parentheses.
+    resolved = referenced_constants(block, constants or {})
+    literals = inline + resolved
     max_literal_chars = max((len(s) for s in literals), default=0)
     total_literal_chars = sum(len(s) for s in literals)
+    # True when the largest prompt came from a constant rather than the call.
+    from_constant = bool(resolved) and max(
+        (len(s) for s in resolved), default=0) > max(
+        (len(s) for s in inline), default=0)
+    origin_note = " (resolved from a same-file constant)" if from_constant else ""
 
     has_maxtok = bool(MAXTOK_PRESENT_RE.search(block))
     maxtok_m = MAXTOK_VAL_RE.search(block)
@@ -259,49 +390,57 @@ def analyze_call(vendor, sig_text, block, rel, line, looped, pricing, assumed_ca
     # 1. Oversized prompt --------------------------------------------------
     if max_literal_chars >= OVERSIZED_PROMPT_CHARS:
         tok = max_literal_chars // CHARS_PER_TOKEN
-        in_price = price_per_token(price, "input") if price else price_per_token(
-            {"input": 5.0}, "input")  # neutral default if model unknown
         reducible = tok * OVERSIZED_REDUCIBLE_FRAC
-        per_call = reducible * in_price
+        per_call = reducible * price_per_token(price, "input")
         findings.append(make_finding(
             "oversized_prompt", "medium", "estimate", rel, line, model_key, per_call,
             "Trim the static prompt/context, move rarely-needed instructions out, "
             "or split into a cacheable prefix + small variable suffix.",
-            f"~{tok:,}-token static literal in the call. Estimate assumes ~"
-            f"{int(OVERSIZED_REDUCIBLE_FRAC*100)}% is trimmable — verify by reading the prompt.",
-            assumed_calls))
+            f"~{tok:,}-token static prompt{origin_note}. Estimate assumes ~"
+            f"{int(OVERSIZED_REDUCIBLE_FRAC*100)}% is trimmable — verify by reading the prompt."
+            + (f" Priced at assumed model {model_key} (actual model not resolvable)."
+               if assumed else ""),
+            assumed_calls, resolution))
 
     # 2. Wrong model tier --------------------------------------------------
-    if price and price.get("suggest"):
+    if price.get("suggest"):
         alt_key, alt = lookup_model(price["suggest"], pricing)
         if alt:
             cur = est_input * price_per_token(price, "input") + est_output * price_per_token(price, "output")
             new = est_input * price_per_token(alt, "input") + est_output * price_per_token(alt, "output")
             per_call = cur - new
             if per_call > 0:
-                sev = "high" if price["tier"] == "premium" else "low"
+                # An assumed model is a weaker signal — don't rank it "high".
+                sev = "medium" if assumed else ("high" if price["tier"] == "premium" else "low")
                 findings.append(make_finding(
-                    "wrong_model_tier", sev, "savings", rel, line, model_key, per_call,
+                    "wrong_model_tier", sev, bucket("savings"), rel, line, model_key, per_call,
                     f"If the task is simple (classification, extraction, short answers), "
                     f"try {alt_key}. Keep {model_key} only where its reasoning is needed.",
-                    f"{model_key} ({price['tier']} tier) at ~{est_input:,} in / ~{est_output} out "
-                    f"tokens/call. Savings shown vs {alt_key}. Judgment call — confirm the task "
-                    f"genuinely needs the premium tier before switching.",
-                    assumed_calls))
+                    (f"Model not resolvable at this call site — priced as {model_key} "
+                     f"({price['tier']} tier) by assumption. Re-run with "
+                     f"--assume-model <id> if that's wrong. "
+                     if assumed else
+                     f"{model_key} ({price['tier']} tier"
+                     + (", read from a same-file constant" if resolution == "constant" else "")
+                     + ") ")
+                    + f"at ~{est_input:,} in / ~{est_output} out tokens/call. Savings shown vs "
+                    f"{alt_key}. Judgment call — confirm the task genuinely needs the premium "
+                    f"tier before switching.",
+                    assumed_calls, resolution))
 
     # 3. Missing caching (Anthropic) --------------------------------------
     if vendor == "anthropic" and not has_cache and max_literal_chars >= CACHE_MIN_PROMPT_CHARS:
         tok = max_literal_chars // CHARS_PER_TOKEN
-        in_price = price_per_token(price, "input") if price else price_per_token({"input": 5.0}, "input")
-        per_call = tok * in_price * CACHE_DISCOUNT * CACHE_HIT_RATE
+        per_call = tok * price_per_token(price, "input") * CACHE_DISCOUNT * CACHE_HIT_RATE
         findings.append(make_finding(
-            "missing_caching", "medium", "savings", rel, line, model_key, per_call,
+            "missing_caching", "medium", bucket("savings"), rel, line, model_key, per_call,
             "Add cache_control:{type:'ephemeral'} to the large stable system/prompt "
             "block so repeated calls read it at ~10% cost.",
-            f"~{tok:,}-token static prompt with no cache_control. Savings assume a warm "
+            f"~{tok:,}-token static prompt{origin_note} with no cache_control. Savings assume a warm "
             f"cache ~{int(CACHE_HIT_RATE*100)}% of calls; only pays off when this prefix "
-            f"repeats across requests within the cache TTL.",
-            assumed_calls))
+            f"repeats across requests within the cache TTL."
+            + (f" Priced at assumed model {model_key}." if assumed else ""),
+            assumed_calls, resolution))
 
     # 4. No streaming ------------------------------------------------------
     if not has_stream and (maxtok_val is None or maxtok_val >= 1000):
@@ -311,7 +450,7 @@ def analyze_call(vendor, sig_text, block, rel, line, looped, pricing, assumed_ca
             "latency and the ability to cancel early.",
             "Long-output call without streaming. No direct token savings, but streaming "
             "improves UX and lets you abort runaway generations — an indirect cost lever.",
-            assumed_calls))
+            assumed_calls, resolution))
 
     # 5. Redundant calls (in a loop) --------------------------------------
     if looped:
@@ -321,26 +460,26 @@ def analyze_call(vendor, sig_text, block, rel, line, looped, pricing, assumed_ca
             "of the loop (and cache it). Consider the Batch API for non-latency-sensitive work.",
             "LLM call inside a loop — cost scales with iteration count. If each call repeats a "
             "large shared prefix, caching or batching cuts it sharply.",
-            assumed_calls))
+            assumed_calls, resolution))
 
     # 6. Uncapped max_tokens ----------------------------------------------
     if not has_maxtok and vendor in ("anthropic", "openai"):
         cap = pricing.get("suggested_output_cap_tokens", 1024)
         ceiling = pricing.get("assumed_uncapped_output_tokens", 4096)
-        out_price = price_per_token(price, "output") if price else price_per_token({"output": 25.0}, "output")
-        per_call = max(ceiling - cap, 0) * out_price
+        per_call = max(ceiling - cap, 0) * price_per_token(price, "output")
         findings.append(make_finding(
             "uncapped_max_tokens", "medium", "risk", rel, line, model_key, per_call,
             f"Set an explicit max_tokens (e.g. ~{cap}) sized to the real output you need.",
             f"No max_tokens set — exposure shown is worst-case output ({ceiling:,} vs a "
-            f"~{cap}-token cap). Not guaranteed spend, but an uncapped runaway risk.",
-            assumed_calls))
+            f"~{cap}-token cap). Not guaranteed spend, but an uncapped runaway risk."
+            + (f" Priced at assumed model {model_key}." if assumed else ""),
+            assumed_calls, resolution))
 
     return findings
 
 
 # --- scanning ----------------------------------------------------------------
-def scan_file(path, root, pricing, assumed_calls):
+def scan_file(path, root, pricing, assumed_calls, assume_override=None):
     try:
         text = path.read_text(encoding="utf-8", errors="ignore")
     except (OSError, UnicodeError):
@@ -353,6 +492,7 @@ def scan_file(path, root, pricing, assumed_calls):
     lines = text.splitlines()
     rel = str(path.relative_to(root))
     findings = []
+    constants = collect_string_constants(text)
 
     # Collect call sites keyed by their opening-paren offset so overlapping
     # signatures (e.g. `.chat.completions.create(` and the legacy
@@ -372,7 +512,7 @@ def scan_file(path, root, pricing, assumed_calls):
         looped = in_loop(lines, line)
         findings.extend(analyze_call(
             vendor, text[match_start:open_idx], block, rel, line, looped,
-            pricing, assumed_calls))
+            pricing, assumed_calls, text, assume_override, constants))
     return findings, len(sites)
 
 
@@ -384,15 +524,22 @@ def walk(root):
                 yield Path(dirpath) / name
 
 
-def run(root, assumed_calls, pricing):
+def run(root, assumed_calls, pricing, assume_override=None):
     all_findings = []
     files_scanned = 0
     total_calls = 0
     for path in walk(root):
         files_scanned += 1
-        f, c = scan_file(path, root, pricing, assumed_calls)
+        f, c = scan_file(path, root, pricing, assumed_calls, assume_override)
         all_findings.extend(f)
         total_calls += c
+
+    # Distinct call sites whose model had to be assumed — disclosed in the
+    # report so an all-assumed run is never mistaken for a precise one.
+    assumed_sites = len({
+        (f["file"], f["line"]) for f in all_findings
+        if f.get("model_resolution") == "assumed"
+    })
 
     order = {"high": 0, "medium": 1, "low": 2}
     all_findings.sort(key=lambda x: (order.get(x["severity"], 3), -x["monthly_usd"]))
@@ -407,11 +554,16 @@ def run(root, assumed_calls, pricing):
             "files_scanned": files_scanned,
             "call_sites": total_calls,
             "assumed_monthly_calls": assumed_calls,
+            "assumed_model_sites": assumed_sites,
             "pricing_last_updated": pricing.get("last_updated"),
             "note": "Monthly figures apply the assumed-calls volume to per-call estimates; "
                     "per_call_usd and per_1k_usd are exact from the pricing table. "
                     "Have Claude read flagged code to prune false positives (esp. "
-                    "oversized_prompt and wrong_model_tier).",
+                    "oversized_prompt and wrong_model_tier). Findings carry "
+                    "model_resolution: literal (model quoted in the call), constant "
+                    "(read from a same-file assignment, e.g. an env-var default), or "
+                    "assumed (unresolvable — a vendor default was substituted and the "
+                    "finding demoted to an estimate; override with --assume-model).",
         },
         "totals": {
             "monthly_savings_usd": round(savings, 2),
@@ -444,6 +596,10 @@ def print_text(result):
     print(f"  Assumed volume: {m['assumed_monthly_calls']:,} calls/mo per site "
           f"(override with --calls)")
     print(f"  Pricing table:  {m['pricing_last_updated']}")
+    if m.get("assumed_model_sites"):
+        print(f"  Assumed model:  {m['assumed_model_sites']} call site(s) had no resolvable "
+              f"model ID —\n                  priced with a vendor default "
+              f"(override with --assume-model).")
     print()
     if not result["findings"]:
         print("  No waste patterns detected. ✓\n")
@@ -455,7 +611,8 @@ def print_text(result):
     for f in result["findings"]:
         label = LABELS.get(f["check"], f["check"])
         tag = {"savings": "save", "estimate": "~save", "risk": "risk", "ux": "ux"}[f["savings_type"]]
-        head = f"  [{f['severity'][:1].upper()}] {label}  {f['file']}:{f['line']}"
+        mark = "  (model assumed)" if f.get("model_resolution") == "assumed" else ""
+        head = f"  [{f['severity'][:1].upper()}] {label}  {f['file']}:{f['line']}{mark}"
         print(head)
         if f["savings_type"] == "ux":
             print(f"        {tag}: latency/UX only")
@@ -474,6 +631,10 @@ def main(argv=None):
     ap.add_argument("--calls", type=int, default=DEFAULT_MONTHLY_CALLS,
                     help="assumed monthly calls per hot call site (default 10000)")
     ap.add_argument("--json", action="store_true", help="emit JSON instead of a text report")
+    ap.add_argument("--assume-model", default=None, metavar="ID",
+                    help="model ID to price call sites whose model can't be resolved "
+                         "(default: a per-vendor common model). Such findings are "
+                         "labelled 'assumed' and reported as estimates.")
     args = ap.parse_args(argv)
 
     root = Path(args.target).expanduser().resolve()
@@ -484,7 +645,10 @@ def main(argv=None):
 
     script_dir = Path(__file__).resolve().parent
     pricing = load_pricing(script_dir)
-    result = run(root, args.calls, pricing)
+    if args.assume_model and not lookup_model(args.assume_model, pricing)[1]:
+        ap.error(f"--assume-model: unknown model '{args.assume_model}'. "
+                 f"Known: {', '.join(sorted(pricing['models']))}")
+    result = run(root, args.calls, pricing, args.assume_model)
 
     if args.json:
         json.dump(result, sys.stdout, indent=2)

@@ -61,7 +61,10 @@ cd api-cost-optimizer
 python3 scripts/scan.py /path/to/your/app                 # human-readable report
 python3 scripts/scan.py /path/to/your/app --json          # machine-readable
 python3 scripts/scan.py /path/to/your/app --calls 50000   # set assumed monthly volume
+python3 scripts/scan.py /path/to/your/app --assume-model claude-sonnet-5
 ```
+
+Run the test suite with `python3 tests/test_model_resolution.py`.
 
 **Using ChatGPT / another assistant?** Run the `--json` command yourself and
 paste the output into your chat with a prompt like: *"Here's a JSON cost report
@@ -105,9 +108,24 @@ finding — everything an assistant needs to help you act on it.
   at the vendor's pricing page before a real budget decision.
 - Coverage is **Anthropic + OpenAI, Python + JS/TS**. Other providers/frameworks
   (LangChain, Gemini, Bedrock, …) aren't detected yet.
-- The analyzer measures **string literals**. Prompts assembled from variables
-  aren't sized, so a clean `oversized_prompt` / `missing_caching` result isn't
-  proof of a lean prompt — it may just mean the prompt is built at runtime.
+- The analyzer measures **string literals**, including prompts hoisted to a
+  module-level constant and passed by name (`system: SYSTEM_PROMPT`) — those are
+  resolved across the file, and findings say so in their `detail`. What still
+  isn't sized: prompts **assembled at runtime** (concatenated from variables,
+  loaded from a file or database, or built by a template function). So a clean
+  `oversized_prompt` / `missing_caching` result isn't proof of a lean prompt —
+  it may just mean the prompt never exists as a literal in the source.
+- **Model resolution.** Every finding carries a `model_resolution` field:
+  `literal` (quoted in the call), `constant` (read from a same-file assignment
+  — this covers `const MODEL = process.env.ANTHROPIC_MODEL || "claude-opus-4-7"`
+  and `os.environ.get("ANTHROPIC_MODEL", "claude-...")`), or `assumed`. When a
+  model genuinely can't be resolved statically — say it arrives on a config
+  object or from a database — the scanner prices the call with a common
+  per-vendor default, **labels the finding `assumed`, demotes it from savings to
+  an estimate, and drops its severity**. `meta.assumed_model_sites` counts how
+  many call sites this applied to. Override the stand-in with
+  `--assume-model <id>`. Treat assumed findings as "worth a look", not as
+  costed savings.
 
 ## Repo layout
 
