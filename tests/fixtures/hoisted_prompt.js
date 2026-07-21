@@ -11,7 +11,7 @@ const SHORT_NOTE = "You are a helpful assistant.";
 
 export async function triage(ticket) {
   return client.messages.create({
-    model: "claude-opus-4-8",
+    model: "claude-sonnet-4-5",
     max_tokens: 2000,
     system: [{ type: "text", text: SYSTEM_PROMPT }],
     messages: [{ role: "user", content: ticket }],
@@ -21,7 +21,7 @@ export async function triage(ticket) {
 // Control: references only a SHORT constant -> must NOT be flagged oversized.
 export async function ping(q) {
   return client.messages.create({
-    model: "claude-opus-4-8",
+    model: "claude-sonnet-4-5",
     max_tokens: 500,
     system: SHORT_NOTE,
     messages: [{ role: "user", content: q }],

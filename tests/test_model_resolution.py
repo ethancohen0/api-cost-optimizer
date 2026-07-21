@@ -43,7 +43,7 @@ def scan(target, *extra):
 
 def findings_for(result, filename, check_name):
     return [f for f in result["findings"]
-            if f["file"].endswith(filename) and f["check"] == check_name]
+            if Path(f["file"]).name == filename and f["check"] == check_name]
 
 
 print("\nmodel resolution")

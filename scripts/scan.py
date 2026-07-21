@@ -331,11 +331,15 @@ def make_finding(check, severity, savings_type, rel, line, model_key,
                  per_call, suggestion, detail, assumed_calls,
                  model_resolution="literal"):
     per_call = round(max(per_call, 0.0), 8)
-    monthly = 0.0 if savings_type == "ux" else round(per_call * assumed_calls, 4)
+    monthly = (0.0 if savings_type in ("ux", "correctness")
+               else round(per_call * assumed_calls, 4))
     return {
         "check": check,
         "severity": severity,
-        "savings_type": savings_type,     # savings | estimate | risk | ux
+        # savings | estimate | risk | ux | correctness
+        # correctness = a config defect with no recoverable dollars; excluded
+        # from every total so it can never inflate the headline.
+        "savings_type": savings_type,
         "file": rel,
         "line": line,
         "model": model_key,
@@ -429,7 +433,15 @@ def analyze_call(vendor, sig_text, block, rel, line, looped, pricing,
                     assumed_calls, resolution))
 
     # 3. Missing caching (Anthropic) --------------------------------------
-    if vendor == "anthropic" and not has_cache and max_literal_chars >= CACHE_MIN_PROMPT_CHARS:
+    # Anthropic ignores cache_control below a per-model prefix length, so the
+    # model's own minimum gates this check: recommending a cache that cannot
+    # take effect is unactionable advice. Fall back to the generic heuristic
+    # for models with no published figure.
+    prefix_tok = max_literal_chars // CHARS_PER_TOKEN
+    min_cache_tok = price.get("min_cacheable_tokens")
+    cache_floor = min_cache_tok or (CACHE_MIN_PROMPT_CHARS // CHARS_PER_TOKEN)
+
+    if vendor == "anthropic" and not has_cache and prefix_tok >= cache_floor:
         tok = max_literal_chars // CHARS_PER_TOKEN
         per_call = tok * price_per_token(price, "input") * CACHE_DISCOUNT * CACHE_HIT_RATE
         findings.append(make_finding(
@@ -440,6 +452,27 @@ def analyze_call(vendor, sig_text, block, rel, line, looped, pricing,
             f"cache ~{int(CACHE_HIT_RATE*100)}% of calls; only pays off when this prefix "
             f"repeats across requests within the cache TTL."
             + (f" Priced at assumed model {model_key}." if assumed else ""),
+            assumed_calls, resolution))
+
+    # 3b. Ineffective caching (Anthropic) ----------------------------------
+    # cache_control is present but the prefix is too short for the model to
+    # honour it. The API doesn't error — it just never caches, so the code
+    # reads as if this optimisation is live when it isn't. Nothing is
+    # recoverable here, so it carries no dollar figure; the cost is the false
+    # belief. Requires a confidently-resolved model — an assumed one can't
+    # support a definitive "this is broken" claim.
+    if (vendor == "anthropic" and has_cache and min_cache_tok
+            and not assumed and 0 < prefix_tok < min_cache_tok):
+        findings.append(make_finding(
+            "ineffective_caching", "medium", "correctness", rel, line, model_key, 0.0,
+            f"Either drop the cache_control (it does nothing here), or grow the cached "
+            f"prefix past {min_cache_tok:,} tokens — e.g. move tool definitions and "
+            f"few-shot examples above the breakpoint — so the cache actually fills.",
+            f"cache_control is set on a ~{prefix_tok:,}-token prefix{origin_note}, but "
+            f"{model_key} silently ignores caching below {min_cache_tok:,} tokens. No "
+            f"error is raised and cache_creation_input_tokens stays 0, so this reads as "
+            f"a working optimisation while every call pays full input price. Verify with "
+            f"usage.cache_read_input_tokens — if it never rises above 0, this is why.",
             assumed_calls, resolution))
 
     # 4. No streaming ------------------------------------------------------
@@ -580,6 +613,7 @@ LABELS = {
     "oversized_prompt": "Oversized prompt",
     "wrong_model_tier": "Wrong model tier",
     "missing_caching": "Missing caching",
+    "ineffective_caching": "Ineffective caching (below model minimum)",
     "no_streaming": "No streaming",
     "redundant_calls": "Redundant calls (in loop)",
     "uncapped_max_tokens": "Uncapped max_tokens",
@@ -610,12 +644,16 @@ def print_text(result):
     print()
     for f in result["findings"]:
         label = LABELS.get(f["check"], f["check"])
-        tag = {"savings": "save", "estimate": "~save", "risk": "risk", "ux": "ux"}[f["savings_type"]]
+        tag = {"savings": "save", "estimate": "~save", "risk": "risk",
+               "ux": "ux", "correctness": "bug"}[f["savings_type"]]
         mark = "  (model assumed)" if f.get("model_resolution") == "assumed" else ""
         head = f"  [{f['severity'][:1].upper()}] {label}  {f['file']}:{f['line']}{mark}"
         print(head)
         if f["savings_type"] == "ux":
             print(f"        {tag}: latency/UX only")
+        elif f["savings_type"] == "correctness":
+            print(f"        {tag}: config defect — no recoverable spend, but not "
+                  f"doing what it looks like")
         else:
             print(f"        {tag}: ${f['per_call_usd']:.6f}/call  "
                   f"${f['per_1k_usd']:.2f}/1K  ${f['monthly_usd']:,.2f}/mo")

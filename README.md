@@ -4,7 +4,7 @@ A [Claude Code](https://claude.com/claude-code) skill that scans a codebase
 calling LLM APIs and flags cost waste — with **estimated monthly savings per
 fix**. Think "AI FinOps for solo devs": the class of tooling that barely exists.
 
-It detects six patterns across **Anthropic (Claude)** and **OpenAI** call sites
+It detects seven patterns across **Anthropic (Claude)** and **OpenAI** call sites
 in **Python** and **JavaScript/TypeScript**:
 
 | Check | What it catches |
@@ -12,6 +12,7 @@ in **Python** and **JavaScript/TypeScript**:
 | `oversized_prompt` | large static prompts/context resent on every call |
 | `wrong_model_tier` | a premium model on a task a cheaper tier could handle |
 | `missing_caching` | large repeated Anthropic prompt with no `cache_control` |
+| `ineffective_caching` | `cache_control` set below the model's minimum — silently a no-op |
 | `no_streaming` | long-output call without streaming (UX/latency lever) |
 | `redundant_calls` | an LLM call inside a loop — batch/cache candidate |
 | `uncapped_max_tokens` | no output cap → runaway-cost exposure |
@@ -64,7 +65,7 @@ python3 scripts/scan.py /path/to/your/app --calls 50000   # set assumed monthly 
 python3 scripts/scan.py /path/to/your/app --assume-model claude-sonnet-5
 ```
 
-Run the test suite with `python3 tests/test_model_resolution.py`.
+Run the test suite with `for t in tests/test_*.py; do python3 "$t"; done`.
 
 **Using ChatGPT / another assistant?** Run the `--json` command yourself and
 paste the output into your chat with a prompt like: *"Here's a JSON cost report
@@ -137,6 +138,9 @@ api-cost-optimizer/
 │   └── pricing.json      # model pricing table, dated
 ├── references/
 │   └── checks.md         # per-check rationale + copy-paste fix snippets
+├── tests/                # regression tests (stdlib only, no runner needed)
+│   ├── fixtures/         # small repos exercising each detection path
+│   └── test_*.py
 └── README.md
 ```
 

@@ -1,4 +1,4 @@
-# The six checks — rationale and fixes
+# The checks — rationale and fixes
 
 Deep reference for each waste pattern the analyzer flags. Pull this in when you
 need the "why" or a copy-pasteable fix. All prices are per 1,000,000 tokens; see
@@ -58,9 +58,10 @@ the cheaper tier against your eval set," not a blanket switch.
 
 ## 3. `missing_caching` — large repeated Anthropic prompt, no `cache_control`
 
-**What it flags (Anthropic only):** a static prompt ≥ ~1,000 tokens with no
-`cache_control` in the call. OpenAI prompt caching is automatic, so this check is
-Anthropic-specific.
+**What it flags (Anthropic only):** a static prompt with no `cache_control` in
+the call, where the prompt is long enough that the model would actually cache it
+(see the minimums in check 3b). OpenAI prompt caching is automatic, so this check
+is Anthropic-specific.
 
 **Why it wastes money:** cache reads cost ~10% of the input price. A stable
 50KB system prompt reused across calls, cached, is ~90% cheaper on the cached
@@ -82,6 +83,51 @@ system=[{
 ```
 Keep volatile content *after* the cached block. Verify with
 `response.usage.cache_read_input_tokens` > 0.
+
+---
+
+## 3b. `ineffective_caching` — `cache_control` below the model's minimum
+
+**What it flags (Anthropic only):** `cache_control` is present, but the cached
+prefix is shorter than the model's **minimum cacheable length**. Anthropic
+silently ignores the marker below that threshold — no error, no cache write, no
+cache read. Every call pays full input price while the code reads as though
+caching is live. This is the inverse of check 3, and in practice the more
+dangerous one: a missing optimisation looks like a gap, but a broken one looks
+*solved*.
+
+| Model | Minimum cacheable prefix |
+|---|---:|
+| Opus 4.8 / 4.7 / 4.6 / 4.5, Haiku 4.5 | 4,096 tokens |
+| Fable 5, Sonnet 4.6, Haiku 3.5, Haiku 3 | 2,048 tokens |
+| Sonnet 4.5 / 4 / 3.7 | 1,024 tokens |
+
+The same prompt can cache on one model and silently not on another — a 3,000
+token prefix caches on Sonnet 4.5 and does nothing on Opus 4.8. Migrating a
+working cache from Sonnet to Opus breaks it with no signal.
+
+**Why there's no dollar figure:** nothing is recoverable. You aren't being
+overcharged relative to the un-cached path — the write premium is never charged
+either. The cost is the false belief, plus whatever decisions rest on it. The
+check is reported as a config defect and excluded from every savings total.
+
+**How to judge it:** confirm what actually sits before the breakpoint. The
+analyzer sizes string literals (including same-file constants), so a prefix
+assembled at runtime may be larger than it can measure — if tool definitions or
+few-shot examples render ahead of the marker, the real prefix may clear the
+minimum. The authoritative check is at runtime.
+
+**Fix — verify first:**
+```python
+print(response.usage.cache_creation_input_tokens)  # 0 on every call?
+print(response.usage.cache_read_input_tokens)      # never rises above 0?
+```
+If both stay 0 across repeated identical-prefix calls, the marker is dead. Then
+either **remove it** (it is doing nothing, and implies an optimisation you don't
+have), or **grow the cached prefix past the minimum** by moving stable content —
+tool definitions, few-shot examples, reference material — above the breakpoint.
+Padding a prompt purely to reach the threshold is usually a losing trade: you pay
+for the padding tokens on every cache read.
 
 ---
 

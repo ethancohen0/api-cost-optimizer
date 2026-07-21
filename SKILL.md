@@ -3,9 +3,9 @@ name: api-cost-optimizer
 description: >-
   Use when asked to audit, reduce, or find waste in the cost of an app that calls
   LLM APIs (Anthropic/Claude or OpenAI, in Python or JS/TS). Scans a codebase for
-  six cost-waste patterns — oversized prompts, wrong model tier, missing caching,
-  no streaming, redundant calls, uncapped max_tokens — and reports estimated
-  monthly savings per fix. Triggers: "AI cost", "LLM cost", "API cost optimizer",
+  seven cost-waste patterns — oversized prompts, wrong model tier, missing caching,
+  ineffective caching, no streaming, redundant calls, uncapped max_tokens — and
+  reports estimated monthly savings per fix. Triggers: "AI cost", "LLM cost", "API cost optimizer",
   "why is my OpenAI/Anthropic bill so high", "reduce token spend", "AI FinOps".
 ---
 
@@ -72,6 +72,14 @@ coverage will be partial.
      say, a retry wrapper) before recommending batching.
    - `no_streaming`: this is UX/latency, not a direct token saving — present it
      honestly as such.
+   - `ineffective_caching`: a `cache_control` below the model's minimum cacheable
+     length is silently ignored by the API. Check what really sits before the
+     breakpoint — tool definitions and few-shot examples render ahead of the
+     system prompt and count toward the prefix, so the real prefix can be larger
+     than the analyzer could measure. Report it as a **config defect, not a
+     saving**: there are no recoverable dollars, and it is excluded from every
+     total. The decisive test is runtime — `usage.cache_read_input_tokens`
+     staying 0 across repeated calls confirms it.
 
 5. **Present the report in the terminal/chat** (nothing is written to disk):
    - A one-line headline: total estimated monthly savings (savings + estimate),
@@ -90,7 +98,7 @@ coverage will be partial.
 ## For detailed per-check explanations and fix snippets
 
 Read `references/checks.md` when you need the deeper rationale or copy-pasteable
-fix examples for any of the six checks. Pull it in on demand — you don't need it
+fix examples for any of the checks. Pull it in on demand — you don't need it
 loaded to run a basic scan.
 
 ## Honesty rules
